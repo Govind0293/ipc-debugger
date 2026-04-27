@@ -1,0 +1,318 @@
+# IPC Debugger — Complete Explanation From Scratch
+
+---
+
+## 1. What is IPC? (The Core Concept)
+
+**IPC = Inter-Process Communication.**
+
+In an operating system, multiple programs (processes) run at the same time. Sometimes they need to talk to each other — share data, send commands, or coordinate work. The methods they use to do this are called IPC mechanisms. This project simulates and debugs three classic IPC mechanisms:
+
+| IPC Type | Real-world analogy | How it works |
+|---|---|---|
+| **Pipe** | A water pipe | One process writes bytes into one end; another reads from the other end. It's a one-way, continuous stream. Has a fixed **buffer size** (e.g., 4096 bytes). |
+| **Message Queue** | A mailbox | Processes send discrete **messages** (packets) into a queue. The receiver picks them up in order. Has a fixed **max message count**. |
+| **Shared Memory (SHM)** | A whiteboard both people can write on | A block of RAM is shared between processes. Extremely fast, but dangerous — two processes writing at the same time cause **race conditions**. Needs a **mutex** (lock) to be safe. |
+
+---
+
+## 2. What the Project Does
+
+The **IPC Debugger** is a **browser-based visual simulator** that:
+- Lets you **create virtual processes** (like Producer, Consumer, Coordinator)
+- Lets you **connect them with IPC channels** (pipe, message queue, or shared memory)
+- **Simulates real data flowing** through those channels in real time
+- **Draws visual graphs** of the topology and throughput
+- **Detects bugs** like deadlocks, race conditions, buffer overflows, and starvation
+- **Logs every event** with timestamps in an event log panel
+
+> Think of it as a "flight simulator" for operating system concepts — you can learn and experiment without writing any C code.
+
+---
+
+## 3. File Structure
+
+```
+IPC Debugger/
+├── index.html   → Structure & layout (what exists on the page)
+├── styles.css   → Appearance (colors, fonts, layout, animations)
+└── app.js       → All logic, simulation, rendering (the brain)
+```
+
+No external frameworks (no React, no Vue). Pure **HTML + CSS + vanilla JavaScript**.
+
+---
+
+## 4. `index.html` — The Page Structure
+
+The page is divided into 4 major regions:
+
+```
+┌─────────────────── HEADER (fixed top bar) ───────────────────────┐
+│  Logo  │  Process/Event/Warning counters  │  Clear | Export | Clock │
+└──────────────────────────────────────────────────────────────────┘
+┌──────────────┬─────────────────────────────┬──────────────────────┐
+│  LEFT        │  CENTER CONTENT             │  RIGHT               │
+│  SIDEBAR     │                             │  SIDEBAR             │
+│              │  [Tab bar: Dashboard /      │                      │
+│  Process     │   Simulate / Timeline /     │  Event Log           │
+│  Manager     │   Diagnostics]              │  (scrollable list    │
+│              │                             │   of all events)     │
+│  Create IPC  │  [Active tab panel content] │                      │
+│  Channel     │                             │                      │
+│              │                             │                      │
+│  Active      │                             │                      │
+│  Channels    │                             │                      │
+└──────────────┴─────────────────────────────┴──────────────────────┘
+```
+
+### Key HTML sections:
+
+| Element | ID/Class | Purpose |
+|---|---|---|
+| `<header class="header">` | — | Fixed top bar with logo, stats, clock |
+| `<aside class="sidebar">` | — | Left panel: process manager + channel creator + channel list |
+| `<div class="center-content">` | — | Middle: tabs + 4 view panels |
+| `<aside class="log-sidebar">` | — | Right: live event log |
+| `<div class="modal-overlay">` | `#modal-overlay` | Add Process popup modal |
+| `<div id="toast-container">` | — | Floating notification toasts |
+
+---
+
+## 5. `styles.css` — The Design System
+
+### CSS Variables (Design Tokens)
+All colors, sizes, and spacing are defined as CSS variables in `:root`:
+```css
+--bg-base:       #0b0e1a;   /* deep dark navy — page background */
+--bg-panel:      #111526;   /* slightly lighter — card backgrounds */
+--accent-purple: #6c63ff;   /* primary accent — pipes */
+--accent-cyan:   #00d9ff;   /* message queues */
+--accent-pink:   #ff6b9d;   /* shared memory */
+--accent-green:  #00e5a0;   /* running / ok states */
+--accent-red:    #ff4d6a;   /* errors / blocked */
+--accent-yellow: #ffd32a;   /* warnings / waiting */
+```
+
+### Layout System
+- Uses **CSS Flexbox** throughout
+- `html, body` → `overflow: hidden` (no page scroll — everything scrolls internally)
+- `.main-layout` → `display: flex` row, fills `calc(100vh - 60px)` below the header
+- `.sidebar` → `overflow-y: auto` (scrollable), `flex-direction: column`
+- `.center-content` → `overflow: hidden` with a flex column (tabs bar fixed at top, view panel scrolls)
+- `.view-panel` → `flex: 1; min-height: 0; overflow-y: auto` (the scrollable dashboard area)
+- `.view-panel > *` → `flex-shrink: 0` (children keep natural height so scrollbar actually works)
+
+### Key component styles:
+| Class | What it styles |
+|---|---|
+| `.panel` | Every card/box (dark background, border, rounded corners) |
+| `.btn`, `.btn-primary`, `.btn-ghost` | All buttons with hover effects |
+| `.process-item` | Each process row in the sidebar |
+| `.channel-item` | Each channel row in the Active Channels list |
+| `.metric-card` | The 4 stat boxes at top of Dashboard |
+| `.log-entry` | Each line in the Event Log |
+| `.channel-sim-row` | Each row in the Simulate tab |
+| `.issue-item` | Each detected bug card in Diagnostics |
+
+---
+
+## 6. `app.js` — The Brain (1270 lines)
+
+### 6.1 Global State Object
+Everything the app "knows" lives in one object:
+```js
+const state = {
+  processes: [],          // array of process objects
+  channels: [],           // array of channel objects
+  events: [],             // array of log entries
+  running: false,         // is simulation running?
+  paused: false,
+  simInterval: null,      // setInterval reference
+  simTick: 0,             // how many simulation steps have elapsed
+  zoom: 1,                // timeline zoom level
+  activeFilter: 'all',    // event log filter
+  selectedIpcType: 'pipe',// which channel type is selected in form
+  stats: {
+    pipeBytes: 0,          // total bytes through pipes
+    msgqMsgs: 0,           // total messages through queues
+    shMemReads: 0,
+    shMemWrites: 0,
+    issues: 0,
+  },
+  throughputHistory: { pipe: [], msgq: [], shmem: [] }, // last 60 data points
+  MAX_HISTORY: 60,
+};
+```
+
+### 6.2 Data Models
+
+**Process object:**
+```js
+{
+  id: 'P1',             // auto-incremented ID
+  name: 'Producer',
+  color: '#6c63ff',     // assigned from PROC_COLORS array
+  state: 'running',     // 'running' | 'waiting' | 'blocked'
+  blockedBy: null,      // ID of blocking process (for deadlocks)
+  bytesIn: 0,
+  bytesOut: 0,
+}
+```
+
+**Channel object:**
+```js
+{
+  id: 'CH1',
+  name: 'data_pipe',
+  type: 'pipe',         // 'pipe' | 'msgqueue' | 'shmem'
+  writerId: 'P1',
+  readerId: 'P2',
+  config: { bufferSize: 4096 },   // type-specific config
+  status: 'idle',       // 'idle' | 'active' | 'error'
+  bytesTransferred: 0,
+  messagesTotal: 0,
+  currentLoad: 0,       // 0-100% — shown as fill bar
+  errors: 0,
+  _paused: false,       // manually paused in simulate tab
+}
+```
+
+---
+
+## 7. The Four Views (Tabs)
+
+### 📊 Dashboard
+**What you see:** Metrics grid → IPC Topology Map → Real-Time Throughput graph
+
+- **Metrics Grid** — 4 cards showing live counts: Pipes, Msg Queues, Shared Mem, Issues Detected
+- **Topology Map** (`<canvas>`) — Draws processes as labeled circles arranged in a ring. Channels are drawn as colored lines between them:
+  - Purple solid line = Pipe
+  - Cyan dashed line = Message Queue
+  - Pink dotted line = Shared Memory
+  - Animated load % shown on active channels
+- **Throughput Graph** (`<canvas>`) — Line chart with gradient fill. Shows bytes/sec over the last 60 simulation ticks for all 3 channel types.
+
+### ⚡ Simulate
+**What you see:** Control buttons → Channel Activity rows
+
+- **Controls:** Run / Pause / Step / Stop buttons + Speed slider (1x–10x)
+- **Scenario Injectors:** Force-inject bugs:
+  - 💀 Deadlock — sets two processes to `blocked`, pointing at each other
+  - ⚡ Race Condition — triggers error on a shared mem channel with no mutex
+  - 🌊 Buffer Overflow — sends data bigger than pipe buffer
+  - 🚫 Starvation — sets a process to `waiting` indefinitely
+- **Channel Activity rows** — One row per channel showing:
+  - Fill bar (how loaded the channel is, turns red >80%)
+  - Live bytes/sec rate
+  - Total bytes transferred
+  - ▶ / ⏸ per-channel pause button
+
+### 📈 Timeline
+**What you see:** Gantt chart + Event detail table
+
+- **Gantt Chart** (`<canvas>`) — Each process gets a horizontal lane. Colored blocks are drawn at each tick where the process was active. Zoom in/out with + / − buttons.
+- **Event Detail Table** — Every transfer event is logged as a row: time, process, channel, type, action, bytes, status. Searchable with the filter box.
+
+### 🔍 Diagnostics
+**What you see:** Detected Issues → Deadlock Detector → Sync Health → Recommendations
+
+- **Detected Issues** — Runs analysis on current state, categorizes issues as Critical / Warning / Info
+- **Deadlock Detector** (`<canvas>`) — Small graph showing processes as circles; red dashed lines connect deadlocked processes
+- **Sync Health** — 4 animated progress bars: Pipe Integrity, Queue Throughput, SHM Safety, Lock Contention
+- **Recommendations** — Plain-English advice based on detected issues
+
+---
+
+## 8. The Simulation Engine
+
+When you click **Run Simulation**, `startSimulation()` is called:
+```
+setInterval(runSimTick, interval_ms)
+```
+Where `interval_ms = max(200, 1000 / speed)` — speed 5x = 200ms per tick.
+
+**Each tick (`runSimTick`):**
+1. Increment `simTick` counter
+2. Push `0` to throughput history arrays (new data point slot)
+3. For each channel (that isn't paused):
+   - Random 40–80% chance to fire a transfer
+   - Generate random bytes (size depends on channel type)
+   - Call `processTransfer(channel, bytes)`
+4. Randomly toggle some process states (running ↔ waiting, 5% chance per tick)
+5. Record timeline event for every process
+6. Redraw topology, throughput graph, timeline, update metrics
+
+**`processTransfer(channel, bytes)` logic:**
+- **Pipe:** Adds bytes to pipeBytes stat. If bytes > buffer size → buffer overflow error logged
+- **Message Queue:** Increments message count. If count > maxMessages → queue full warning logged
+- **Shared Memory:** Randomly decides read or write. If mutex = 'none' and random < 20% → race condition warning logged
+
+---
+
+## 9. Canvas Rendering
+
+Three canvas elements are drawn entirely with the HTML5 Canvas 2D API (no chart library):
+
+| Canvas | Function | What it draws |
+|---|---|---|
+| `#topology-canvas` | `drawTopology()` | Processes as circles in a ring, channels as color-coded lines with arrowheads and labels |
+| `#throughput-canvas` | `drawThroughput()` | Line chart with gradient area fill, Y-axis labels, grid lines |
+| `#timeline-canvas` | `drawTimeline()` | Gantt-style process lanes with event blocks |
+| `#deadlock-canvas` | `drawDeadlockGraph()` | Small process dependency graph with red dashed edges for deadlocks |
+
+All canvases re-render on window resize and on tab switch.
+
+---
+
+## 10. The Event Log
+
+Every action is recorded with `addLog(message, level, tag, channelType)`:
+- `level`: `'info'` | `'warn'` | `'error'`
+- Each entry appended to `state.events[]` and rendered in the right sidebar
+- Color-coded left border: cyan = info, orange = warn, red = error
+- Filterable with All / Info / Warn / Error buttons
+- `rebuildLog()` re-renders only matching entries when filter changes
+- Auto-scrolls to bottom on new entries
+
+---
+
+## 11. Export Feature
+
+The **Export** button calls `exportLogs()`:
+- Creates a JSON blob containing all events, channels, and processes
+- Triggers browser download as `ipc-debug-<timestamp>.json`
+
+---
+
+## 12. Initial Demo Setup
+
+When the page loads, `initDemo()` automatically runs and pre-creates:
+- **3 processes:** Producer (running), Consumer (running), Coordinator (waiting)
+- **2 channels:**
+  - `data_pipe` — Pipe from Producer → Consumer (4096 byte buffer)
+  - `ctrl_queue` — Message Queue from Coordinator → Producer (16 max messages)
+
+This gives you something to look at immediately without manually setting up anything.
+
+---
+
+## 13. Summary — How It All Connects
+
+```
+User clicks "Run Simulation"
+        │
+        ▼
+startSimulation() → setInterval → runSimTick() every N ms
+        │
+        ├── processTransfer() → updates state.stats, state.throughputHistory
+        │         └── addLog() → renders to Event Log sidebar
+        │                   └── updateHeaderCounters()
+        │
+        ├── drawTopology()   → canvas: process nodes + channel edges
+        ├── drawThroughput() → canvas: live line chart
+        ├── drawTimeline()   → canvas: Gantt chart
+        └── updateMetrics()  → updates 4 metric cards
+```
+
+The entire app is **reactive by redraw** — there's no framework, no virtual DOM. Every state change just calls the relevant render/draw function directly.
